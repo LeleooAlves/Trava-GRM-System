@@ -1,5 +1,5 @@
 import { createSheetsClient } from './sheets-db.mjs';
-import { connectGoogleSheets, getGoogleSheetsToken, hasGoogleSheetsToken } from './google-auth.js';
+import { connectGoogleSheets, getGoogleSheetsToken, hasGoogleSheetsToken, restoreGoogleSheetsSession } from './google-auth.js';
 
 const sheetsDb = createSheetsClient({
     spreadsheetId: '12KvLRoilCk7xA6qZZF8isZS_Wp48bEjhYx8215gGLno',
@@ -218,7 +218,7 @@ async function init() {
         connectButton.disabled = true;
         connectButton.textContent = 'Conectando...';
         try {
-            await connectGoogleSheets();
+            await connectGoogleSheets({ forcePrompt: true });
             await initializeDatabase();
         } catch (error) {
             console.error('Falha na autenticação Google:', error);
@@ -229,6 +229,9 @@ async function init() {
         }
     });
 
+    if (!hasGoogleSheetsToken()) {
+        await restoreGoogleSheetsSession();
+    }
     if (!hasGoogleSheetsToken()) {
         updateConnectionStatus(false, new Error('Conecte-se ao Google Sheets'));
         return;
