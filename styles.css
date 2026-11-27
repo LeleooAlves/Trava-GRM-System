@@ -217,6 +217,26 @@ html, body {
     color: #e5e7eb;
 }
 
+.connect-sheets-btn {
+    margin-left: auto;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 6px;
+    padding: 5px 10px;
+    background: transparent;
+    color: #ffffff;
+    font: inherit;
+    cursor: pointer;
+}
+
+.connect-sheets-btn:hover {
+    background: rgba(255, 255, 255, 0.12);
+}
+
+.connect-sheets-btn:disabled {
+    cursor: wait;
+    opacity: 0.7;
+}
+
 /* ==========================================
    Main Content Layout
    ========================================== */

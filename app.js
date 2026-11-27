@@ -1,10 +1,5 @@
-import { createClient } from '@supabase/supabase-js';
-
-// Supabase Configuration
-const SUPABASE_URL = 'https://qgffvxpikbabtxkqhmxk.supabase.co';
-const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFnZmZ2eHBpa2JhYnR4a3FobXhrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjU4MjI2MDEsImV4cCI6MjA4MTM5ODYwMX0.alpb3S9w75U2Ue_wH7Sn1V1U5i77buaoqLXGF-BoWL0';
-
-const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+import { createSheetsClient } from './sheets-db.mjs';
+import { connectGoogleSheets, getGoogleSheetsToken, hasGoogleSheetsToken } from './google-auth.js';
 
 // State
 let currentProjectId = null;
@@ -121,16 +116,73 @@ function autoFillNewProjectEmails() {
 
 // --- Initialization ---
 
+let pollingInitialized = false;
+
+function formatConnectionError(error) {
+    const message = error?.message || String(error || '');
+    if (error?.code === 'RESOURCE_EXHAUSTED' || /quota exceeded/i.test(message)) {
+        return 'Limite de leituras atingido. Aguarde um minuto.';
+    }
+    if (/OAuth2|unauthorized|invalid credentials|HTTP 401|HTTP 403/i.test(message)) {
+        return 'Conecte-se ao Google Sheets';
+    }
+    return message || 'Desconectado';
+}
+
+function updateConnectionStatus(isOnline, error = null) {
+    const status = document.getElementById('connectionStatus');
+    const text = document.getElementById('connectionText');
+    const connectButton = document.getElementById('connectSheetsBtn');
+    if (status) status.className = `status-indicator ${isOnline ? 'online' : 'offline'}`;
+    if (text) text.textContent = isOnline ? 'Sincronizado' : formatConnectionError(error);
+    if (connectButton) connectButton.hidden = isOnline;
+}
+
 async function init() {
-    if (!supabase) return;
     loadGroupSettings();
     updateProjectControlsVisibility(false);
-    await loadProjects();
-    await updateAggregateStats();
     setupEventListeners();
-    setupRealtime();
     initNavSlider();
     setupExtensionListener();
+
+    const connectButton = document.getElementById('connectSheetsBtn');
+    connectButton.addEventListener('click', async () => {
+        connectButton.disabled = true;
+        connectButton.textContent = 'Conectando...';
+        try {
+            await connectGoogleSheets();
+            await initializeDatabase();
+        } catch (error) {
+            console.error('Falha na autenticação Google:', error);
+            updateConnectionStatus(false, error);
+        } finally {
+            connectButton.disabled = false;
+            connectButton.textContent = 'Conectar Google Sheets';
+        }
+    });
+
+    if (!hasGoogleSheetsToken()) {
+        updateConnectionStatus(false, new Error('Conecte-se ao Google Sheets'));
+        return;
+    }
+    await initializeDatabase();
+}
+
+async function initializeDatabase() {
+    const { error } = await sheetsDb.from('projects').select('id').limit(1);
+    if (error) {
+        console.error('Falha ao conectar à planilha:', error.message);
+        updateConnectionStatus(false, error);
+        return;
+    }
+
+    updateConnectionStatus(true);
+    await loadProjects();
+    await updateAggregateStats();
+    if (!pollingInitialized) {
+        setupSheetsPolling();
+        pollingInitialized = true;
+    }
 }
 
 // Listen for messages from the extension background
@@ -146,10 +198,10 @@ function setupExtensionListener() {
     }
 }
 
-// --- Supabase Interaction ---
+// --- Google Sheets Interaction ---
 
 async function loadProjects() {
-    const { data, error } = await supabase
+    const { data, error } = await sheetsDb
         .from('projects')
         .select('*')
         .eq('status', 'active')
@@ -179,7 +231,7 @@ async function createProject(name) {
     if (!name.trim()) return;
 
     // Check for existing project
-    const { data: existing } = await supabase
+    const { data: existing } = await sheetsDb
         .from('projects')
         .select('id')
         .eq('name', name)
@@ -205,7 +257,7 @@ async function createProject(name) {
     const insertData = { name: name, allowed_emails: emails };
     if (projectETA) insertData.eta = projectETA;
 
-    const { data, error } = await supabase
+    const { data, error } = await sheetsDb
         .from('projects')
         .insert([insertData])
         .select()
@@ -243,7 +295,7 @@ async function createProject(name) {
             target_amount: 0,
             current_amount: 0
         }));
-        await supabase.from('project_goals').insert(goalsToInsert);
+        await sheetsDb.from('project_goals').insert(goalsToInsert);
 
         newProjectModal.style.display = 'none';
         newProjectNameInput.value = '';
@@ -267,7 +319,7 @@ async function loadProjectData(projectId) {
     currentProjectId = projectId;
 
     // Load Goals
-    const { data: goals, error: goalsError } = await supabase
+    const { data: goals, error: goalsError } = await sheetsDb
         .from('project_goals')
         .select('*')
         .eq('project_id', projectId);
@@ -278,7 +330,7 @@ async function loadProjectData(projectId) {
     }
 
     // Load Project Details
-    const { data: project, error: projError } = await supabase
+    const { data: project, error: projError } = await sheetsDb
         .from('projects')
         .select('eta, team_size')
         .eq('id', projectId)
@@ -389,7 +441,7 @@ async function toggleProjectPause() {
         };
         if (existingMetaGoal && existingMetaGoal.id) goalData.id = existingMetaGoal.id;
 
-        const { error } = await supabase.from('project_goals').upsert([goalData]);
+        const { error } = await sheetsDb.from('project_goals').upsert([goalData]);
         if (error) {
             showToast('Erro ao retomar projeto: ' + error.message);
         } else {
@@ -409,7 +461,7 @@ async function toggleProjectPause() {
         };
         if (existingMetaGoal && existingMetaGoal.id) goalData.id = existingMetaGoal.id;
 
-        const { error } = await supabase.from('project_goals').upsert([goalData]);
+        const { error } = await sheetsDb.from('project_goals').upsert([goalData]);
         if (error) {
             showToast('Erro ao pausar projeto: ' + error.message);
         } else {
@@ -425,7 +477,7 @@ async function toggleProjectPause() {
 async function updateETA(newDate) {
     if (!currentProjectId) return;
 
-    const { error } = await supabase
+    const { error } = await sheetsDb
         .from('projects')
         .update({ eta: newDate })
         .eq('id', currentProjectId);
@@ -458,10 +510,10 @@ async function finishProject() {
                     current_amount: 0
                 };
                 if (existingMetaGoal && existingMetaGoal.id) goalData.id = existingMetaGoal.id;
-                await supabase.from('project_goals').upsert([goalData]);
+                await sheetsDb.from('project_goals').upsert([goalData]);
             }
 
-            const { error } = await supabase
+            const { error } = await sheetsDb
                 .from('projects')
                 .update({ status: 'completed', sync_requested_at: new Date().toISOString() })
                 .eq('id', currentProjectId);
@@ -529,7 +581,7 @@ async function saveGoals() {
 
     // Update each existing goal individually by primary key (avoids any upsert conflict)
     for (const record of toUpdate) {
-        const { error } = await supabase
+        const { error } = await sheetsDb
             .from('project_goals')
             .update({
                 target_amount: record.target_amount,
@@ -541,7 +593,7 @@ async function saveGoals() {
 
     // Insert truly new goals
     if (!saveError && toInsert.length > 0) {
-        const { error } = await supabase
+        const { error } = await sheetsDb
             .from('project_goals')
             .insert(toInsert);
         if (error) saveError = error;
@@ -558,32 +610,16 @@ async function saveGoals() {
 
 // --- Real-time Logic ---
 
-function setupRealtime() {
-    const syncText = document.getElementById('connectionText');
-    const syncDot = document.getElementById('connectionStatus');
-
-    const setStatus = (online) => {
-        if (!syncText || !syncDot) return;
-        if (online) {
-            syncText.textContent = 'Sincronizado';
-            syncDot.className = 'status-indicator online';
-        } else {
-            syncText.textContent = 'Desconectado';
-            syncDot.className = 'status-indicator offline';
-        }
+function setupSheetsPolling() {
+    const handleStatus = (status, error) => {
+        if (status === 'SUBSCRIBED') updateConnectionStatus(true);
+        if (status === 'CHANNEL_ERROR') updateConnectionStatus(false, error);
     };
 
-    // Single Channel for Goal Updates
-    const goalsChannel = supabase
-        .channel('public:project_goals')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'project_goals' }, payload => {
-            console.log('Realtime update received:', payload);
-            setStatus(true);
-
-            // 1. Update Aggregate Stats (Always)
+    sheetsDb
+        .channel('project_goals')
+        .on('sheets_changes', { event: '*', table: 'project_goals' }, payload => {
             updateAggregateStats();
-
-            // 2. Update Current Project UI (If relevant)
             if (currentProjectId && payload.new && payload.new.project_id === currentProjectId) {
                 const goal = payload.new;
                 const cleanKey = goal.type_key.toString().replace(/%/g, '').trim();
@@ -591,21 +627,17 @@ function setupRealtime() {
                 updateUI();
             }
         })
-        .subscribe((status) => {
-            if (status === 'SUBSCRIBED') setStatus(true);
-            if (status === 'CLOSED' || status === 'CHANNEL_ERROR') setStatus(false);
-        });
+        .subscribe(handleStatus);
 
-    // Channel for Project Status Changes (e.g. Completed)
-    const projectsChannel = supabase
-        .channel('public:projects')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'projects' }, () => {
+    sheetsDb
+        .channel('projects')
+        .on('sheets_changes', { event: '*', table: 'projects' }, () => {
             // Refresh stats when projects are added or finished
             updateAggregateStats();
             // Maybe refresh list if on project selection screen?
             if (!currentProjectId) loadProjects();
         })
-        .subscribe();
+        .subscribe(handleStatus);
 }
 
 // --- UI Logic ---
@@ -877,7 +909,7 @@ async function loadCompletedProjects(searchTerm = '') {
 
     listContainer.innerHTML = '<div class="loading-state">Buscando projetos...</div>';
 
-    let query = supabase
+    let query = sheetsDb
         .from('projects')
         .select('*')
         .eq('status', 'completed')
@@ -902,7 +934,7 @@ async function loadCompletedProjects(searchTerm = '') {
 
     // Fetch goals for these projects to show details
     const projectIds = projects.map(p => p.id);
-    const { data: allGoals, error: goalsError } = await supabase
+    const { data: allGoals, error: goalsError } = await sheetsDb
         .from('project_goals')
         .select('*')
         .in('project_id', projectIds);
@@ -980,7 +1012,7 @@ async function revertProject(projectId, projectName) {
         'Reverter Projeto',
         `Tem certeza que deseja reverter o projeto "${projectName}" de volta para a aba "Em Andamento"?`,
         async () => {
-            const { error } = await supabase
+            const { error } = await sheetsDb
                 .from('projects')
                 .update({ status: 'active' })
                 .eq('id', projectId);
@@ -1022,7 +1054,7 @@ async function deleteProject(projectId) {
         'Apagar Projeto',
         'Tem certeza? Isso apagará o projeto e todas as metas permanentemente.',
         async () => {
-            const { error: goalsError } = await supabase
+            const { error: goalsError } = await sheetsDb
                 .from('project_goals')
                 .delete()
                 .eq('project_id', projectId);
@@ -1032,7 +1064,7 @@ async function deleteProject(projectId) {
                 return;
             }
 
-            const { error: projectError } = await supabase
+            const { error: projectError } = await sheetsDb
                 .from('projects')
                 .delete()
                 .eq('id', projectId);
@@ -1124,7 +1156,7 @@ async function saveEditType() {
     const initialTypes = isDiferenciado ? ['0-100%'] : ['0-20', '20-50', '50-80', '80-100'];
 
     // 1. Delete existing goals for this project
-    const { error: deleteError } = await supabase
+    const { error: deleteError } = await sheetsDb
         .from('project_goals')
         .delete()
         .eq('project_id', currentProjectId);
@@ -1142,7 +1174,7 @@ async function saveEditType() {
         current_amount: 0
     }));
 
-    const { error: insertError } = await supabase
+    const { error: insertError } = await sheetsDb
         .from('project_goals')
         .insert(goalsToInsert);
 
@@ -1164,7 +1196,7 @@ async function openAccessModal() {
     }
 
     // Fetch current emails
-    const { data, error } = await supabase
+    const { data, error } = await sheetsDb
         .from('projects')
         .select('allowed_emails')
         .eq('id', currentProjectId)
@@ -1191,7 +1223,7 @@ async function saveAccess() {
         .filter(e => e.length > 0)        // Remove empty
         .join(',');                       // Join back with simple comma
 
-    const { error } = await supabase
+    const { error } = await sheetsDb
         .from('projects')
         .update({ allowed_emails: emails })
         .eq('id', currentProjectId);
@@ -1207,25 +1239,25 @@ async function saveAccess() {
 // Reuse existing updateAggregateStats code...
 async function updateAggregateStats() {
     // 1. Total Keywords (current_amount summed across all non-system goals)
-    const { data: goals, error: ge } = await supabase
+    const { data: goals, error: ge } = await sheetsDb
         .from('project_goals')
         .select('type_key, current_amount')
         .neq('type_key', '__pause_meta__');
     const totalKW = goals ? goals.reduce((acc, g) => acc + (g.current_amount || 0), 0) : 0;
 
     // 2. Projects Adicionados (Total count of active + completed projects)
-    const { count: totalAdded, error: ae } = await supabase.from('projects').select('*', { count: 'exact', head: true });
+    const { count: totalAdded, error: ae } = await sheetsDb.from('projects').select('*', { count: 'exact', head: true });
 
     // 3. Projects Finalizados (count of 'completed')
-    const { count: totalFinished, error: fe } = await supabase.from('projects').select('*', { count: 'exact', head: true }).eq('status', 'completed');
+    const { count: totalFinished, error: fe } = await sheetsDb.from('projects').select('*', { count: 'exact', head: true }).eq('status', 'completed');
 
     // 4. Average Active Completion Time (Excluding Pauses)
-    const { data: completedProjects } = await supabase
+    const { data: completedProjects } = await sheetsDb
         .from('projects')
         .select('id, created_at, sync_requested_at')
         .eq('status', 'completed');
 
-    const { data: pauseGoals } = await supabase
+    const { data: pauseGoals } = await sheetsDb
         .from('project_goals')
         .select('project_id, target_amount, current_amount')
         .eq('type_key', '__pause_meta__');
@@ -1418,7 +1450,7 @@ function setupEventListeners() {
         if (!currentProjectId) return;
         const teamSize = parseInt(size) || 1;
 
-        const { error } = await supabase
+        const { error } = await sheetsDb
             .from('projects')
             .update({ team_size: teamSize })
             .eq('id', currentProjectId);
@@ -1708,7 +1740,7 @@ async function confirmAddType() {
         goalData.id = existing.id;
     }
 
-    const { data, error } = await supabase
+    const { data, error } = await sheetsDb
         .from('project_goals')
         .upsert([goalData])
         .select();
@@ -1737,7 +1769,7 @@ async function deleteTypeGoal(typeKey) {
         async () => {
             const goal = projectGoals[typeKey];
             if (goal && goal.id) {
-                const { error } = await supabase
+                const { error } = await sheetsDb
                     .from('project_goals')
                     .delete()
                     .eq('id', goal.id);
