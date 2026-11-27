@@ -49,7 +49,11 @@ function loadGroupSettings() {
     try {
         const saved = localStorage.getItem(SETTINGS_KEY);
         if (saved) {
-            groupSettings = JSON.parse(saved);
+            const parsed = JSON.parse(saved);
+            groupSettings = {
+                esporadico: parseGroupEmails(parsed.esporadico),
+                fixo: parseGroupEmails(parsed.fixo)
+            };
         }
     } catch (e) {
         console.error('Error loading group settings:', e);
@@ -57,19 +61,67 @@ function loadGroupSettings() {
     updateSettingsUI();
 }
 
-function saveGroupSettings() {
+function parseGroupEmails(value) {
+    return String(value || '')
+        .split(/[\n,;]+/)
+        .map(email => email.trim().toLowerCase())
+        .filter(Boolean);
+}
+
+function getGroupSettingsRow() {
+    return {
+        id: 'group_settings',
+        esporadico: (groupSettings.esporadico || []).join('\n'),
+        fixo: (groupSettings.fixo || []).join('\n'),
+        updated_at: new Date().toISOString()
+    };
+}
+
+function applyGroupSettingsRow(row) {
+    groupSettings = {
+        esporadico: parseGroupEmails(row.esporadico),
+        fixo: parseGroupEmails(row.fixo)
+    };
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(groupSettings));
+    updateSettingsUI();
+}
+
+async function syncGroupSettingsFromSheet() {
+    const { data, error } = await sheetsDb
+        .from('settings')
+        .select('*')
+        .eq('id', 'group_settings')
+        .maybeSingle();
+
+    if (error) {
+        console.error('Falha ao carregar configurações da planilha:', error.message);
+        showToast('Erro ao carregar configurações da planilha: ' + error.message);
+        return;
+    }
+
+    if (data) {
+        applyGroupSettingsRow(data);
+        return;
+    }
+
+    if (!groupSettings.esporadico.length && !groupSettings.fixo.length) return;
+
+    const { error: saveError } = await sheetsDb
+        .from('settings')
+        .upsert([getGroupSettingsRow()]);
+
+    if (saveError) {
+        console.error('Falha ao migrar configurações para a planilha:', saveError.message);
+        showToast('Erro ao salvar configurações na planilha: ' + saveError.message);
+    }
+}
+
+async function saveGroupSettings() {
     const esporadicoText = document.getElementById('settingsEsporadicoEmails').value;
     const fixoText = document.getElementById('settingsFixoEmails').value;
 
-    const esporadicoEmails = esporadicoText
-        .split(/[\n,;]+/)
-        .map(e => e.trim().toLowerCase())
-        .filter(e => e);
-
-    const fixoEmails = fixoText
-        .split(/[\n,;]+/)
-        .map(e => e.trim().toLowerCase())
-        .filter(e => e);
+    const esporadicoEmails = parseGroupEmails(esporadicoText);
+    const fixoEmails = parseGroupEmails(fixoText);
 
     groupSettings = {
         esporadico: esporadicoEmails,
@@ -78,7 +130,18 @@ function saveGroupSettings() {
 
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(groupSettings));
     updateSettingsUI();
-    showToast('Configurações de grupos salvas com sucesso! ⚙️');
+
+    const { error } = await sheetsDb
+        .from('settings')
+        .upsert([getGroupSettingsRow()]);
+
+    if (error) {
+        console.error('Falha ao salvar configurações na planilha:', error.message);
+        showToast('Erro ao salvar configurações na planilha: ' + error.message);
+        return;
+    }
+
+    showToast('Configurações salvas na planilha!');
 }
 
 function updateSettingsUI() {
@@ -182,6 +245,7 @@ async function initializeDatabase() {
     }
 
     updateConnectionStatus(true);
+    await syncGroupSettingsFromSheet();
     await loadProjects();
     await updateAggregateStats();
     if (!pollingInitialized) {
@@ -641,6 +705,13 @@ function setupSheetsPolling() {
             updateAggregateStats();
             // Maybe refresh list if on project selection screen?
             if (!currentProjectId) loadProjects();
+        })
+        .subscribe(handleStatus);
+
+    sheetsDb
+        .channel('settings')
+        .on('sheets_changes', { event: '*', table: 'settings' }, payload => {
+            if (payload.new?.id === 'group_settings') applyGroupSettingsRow(payload.new);
         })
         .subscribe(handleStatus);
 }

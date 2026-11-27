@@ -18,6 +18,12 @@ const TABLES = {
     'target_amount',
     'current_amount',
     'created_at'
+  ],
+  settings: [
+    'id',
+    'esporadico',
+    'fixo',
+    'updated_at'
   ]
 };
 
@@ -189,7 +195,7 @@ export function createSheetsClient({
       row.eta ??= '';
       row.sync_requested_at ??= '';
       row.allowed_emails ??= '';
-    } else {
+    } else if (table === 'project_goals') {
       row.target_amount ??= 0;
       row.current_amount ??= 0;
     }
