@@ -1,6 +1,11 @@
 import { createSheetsClient } from './sheets-db.mjs';
 import { connectGoogleSheets, getGoogleSheetsToken, hasGoogleSheetsToken } from './google-auth.js';
 
+const sheetsDb = createSheetsClient({
+    spreadsheetId: '12KvLRoilCk7xA6qZZF8isZS_Wp48bEjhYx8215gGLno',
+    getAccessToken: getGoogleSheetsToken
+});
+
 // State
 let currentProjectId = null;
 let projectGoals = {}; // { '0-20': { target: 0, current: 0, id: ... } }
